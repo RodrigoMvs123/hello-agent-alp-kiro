@@ -130,7 +130,7 @@ Go to your repo: **Settings → Secrets and variables → Actions → New reposi
 
 ### Step 5 — Push to main
 
-The deploy workflow triggers automatically on every push to `main` that touches `agent.alp.json`, `server.py`, or `requirements.txt`.
+The deploy workflow triggers automatically on every push to `main` that touches `hello-agent-alp-kiro/agent.alp.json`, `hello-agent-alp-kiro/server.py`, `hello-agent-alp-kiro/requirements.txt`, `hello-agent-alp-kiro/render.yaml`, or the root `Dockerfile`.
 
 You can also trigger it manually: **Actions → Deploy ALP Agent → Run workflow**
 
@@ -152,7 +152,7 @@ Once deployed:
 
 ```bash
 git clone https://github.com/RodrigoMvs123/hello-agent-alp-kiro
-cd hello-agent-alp-kiro
+cd hello-agent-alp-kiro/hello-agent-alp-kiro
 
 pip install -r requirements.txt
 cp .env.example .env        # then fill in all keys
@@ -188,16 +188,32 @@ Server starts at **http://localhost:8000** — open the dashboard for all links.
 | `GET /persona` | System prompt for any runtime |
 | `GET /agents` | All hosted agent cards |
 | `GET /tools` | Tool list (Claude Code / Claude Desktop) |
-| `POST /tools/{name}` | Execute any of the 11 tools |
+| `POST /tools/{name}` | Execute any of the 13 tools |
 | `POST /upload` | Upload audio/video file directly (multipart/form-data) |
 | `POST /ingest-url` | Ingest audio/video from a public URL or Google Drive share link |
-| `GET /mcp` | MCP SSE stream (Kiro) |
-| `POST /mcp` | MCP JSON-RPC receiver (Kiro) |
+| `POST /mcp` | MCP Streamable HTTP endpoint (stateless; Claude custom connector, Kiro) |
+| `GET /mcp` | Legacy MCP HTTP+SSE stream (existing Kiro config) |
+| `DELETE /mcp` | 405 — stateless, no session to terminate |
 | `POST /chat` | Gemini chat API |
 | `GET /chat-ui` | Chat UI in the browser |
 | `GET /logs` | Last 50 log entries |
 
 ---
+
+## Connect as a Claude custom connector
+
+Add this URL as a remote MCP server / custom connector (no authentication):
+
+```
+https://hello-agent-alp-kiro.onrender.com/mcp
+```
+
+The endpoint speaks Streamable HTTP and exposes **read-only tools only** by
+default (`greet`, `echo`, `get_agent_card`, `chat`, `search_knowledge`,
+`web_search`, `search_knowledge_db`, `summarize_topic_updates`). The write
+tools (`remember`, `forget`, `research_topic`, `ingest_media`) and `recall`
+are exposed only when `MCP_EXPOSE_WRITE_TOOLS=true` — never enable that on
+the public, unauthenticated deployment.
 
 ## Connect to Kiro
 
@@ -213,7 +229,7 @@ Paste into `.kiro/settings/mcp.json`:
 }
 ```
 
-For the deployed version replace the URL with `https://hello-agent-alp-kiro.onrender.com/mcp`.
+For the deployed version replace the URL with `https://hello-agent-alp-kiro.onrender.com/mcp`. The legacy HTTP+SSE transport is still served on `GET /mcp` for this config; Streamable HTTP clients use `POST /mcp` on the same URL.
 
 ---
 

@@ -2,8 +2,8 @@
 
 ## Resume here
 
-Next action (agent): finish repo hygiene + registry files (1.7, 2.2–2.4),
-then open the PR. After this PR is opened, the next action is the maintainer's: test branch
+Next action (agent): remove `python312.exe` on this branch, then open
+the PR. After this PR is opened, the next action is the maintainer's: test branch
 `feat/mcp-streamable-http-claude-connector`, merge when satisfied, redeploy to
 Render, and add `https://hello-agent-alp-kiro.onrender.com/mcp` as a Claude
 custom connector (step 1.9). Do not run `mcp-publisher` before that live check
@@ -19,13 +19,13 @@ passes (step 2.4 is maintainer-only).
 | 1.4 | Add CORS | done | 2026-12-16 |
 | 1.5 | Tool `title` + `readOnlyHint`/`destructiveHint` from the card's `readonly` | done | 2026-12-16 |
 | 1.6 | Public `/mcp` read-only by default; write tools gated by `MCP_EXPOSE_WRITE_TOOLS` (default `false`); reject local paths in `ingest_media` unless flag on | done | 2026-12-16 |
-| 1.7 | Fix `deploy.yml` paths / pip install location; remove `python312.exe`; correct tool counts + Connect section if actually wrong | todo | 2026-12-16 |
+| 1.7 | Fix `deploy.yml` paths / pip install location; remove `python312.exe`; correct tool counts + Connect section if actually wrong | in progress | 2026-12-16 |
 | 1.8 | Verify locally: curl `initialize`, `tools/list`, `tools/call`; MCP Inspector | done | 2026-12-16 |
 | 1.9 | After redeploy: repeat against live URL, add as Claude custom connector | blocked (maintainer) | 2026-12-16 |
 | 2.1 | Read current MCP Registry publishing docs/schema | done | 2026-12-16 |
-| 2.2 | Add root `server.json` (remote `streamable-http`) | todo | 2026-12-16 |
-| 2.3 | Validate `server.json` against the schema, record result | todo | 2026-12-16 |
-| 2.4 | Document exact `mcp-publisher` login/publish commands (maintainer runs them) | todo | 2026-12-16 |
+| 2.2 | Add root `server.json` (remote `streamable-http`) | done | 2026-12-16 |
+| 2.3 | Validate `server.json` against the schema, record result | done | 2026-12-16 |
+| 2.4 | Document exact `mcp-publisher` login/publish commands (maintainer runs them) | done | 2026-12-16 |
 
 ## Verified facts (2026-12-16, against `main` @ `5f90f3a`)
 
@@ -103,6 +103,18 @@ Tool counts were verified in code, not taken from the issue draft:
 
 ## Dated log
 
+- 2026-12-16 — Steps 1.7 (partial), 2.2–2.4: fixed `deploy.yml` path filter
+  to the real `hello-agent-alp-kiro/` files (+ root `Dockerfile`) and its
+  `pip install` to `hello-agent-alp-kiro/requirements.txt` (YAML parses).
+  Corrected only the verified-stale counts: README "11 tools" → 13 and a
+  Claude custom-connector Connect section added; `AVAILABLE_TOOLS.txt`
+  totals 11 → 13, topic tools added to its read-only/read-write lists, MCP
+  endpoint description updated. Added root `server.json`
+  (`io.github.RodrigoMvs123/hello-agent-alp-kiro`, version 2.0.0, remote
+  `streamable-http` → `https://hello-agent-alp-kiro.onrender.com/mcp`,
+  88-character description); validated with Python `jsonschema` against the
+  official `2025-12-11/server.schema.json` fetched from
+  static.modelcontextprotocol.io → **valid**. `mcp-publisher` was not run.
 - 2026-12-16 — Steps 1.2–1.6, 1.8: implemented stateless Streamable HTTP in
   `hello-agent-alp-kiro/server.py` (protocol negotiation for 2025-11-25 /
   2025-06-18 / 2025-03-26 / 2024-11-05, 202 for notifications, Accept
@@ -126,6 +138,27 @@ Tool counts were verified in code, not taken from the issue draft:
   Verified tool counts, deployment target, `deploy.yml`, and `python312.exe`
   as recorded above. Step 2.1: read the official MCP Registry quickstart and
   the 2025-12-11 `server.schema.json`.
+
+## Publishing to the MCP Registry (maintainer only, step 2.4)
+
+Run these only after step 1.9 passes on the live URL. From the repository
+root (where `server.json` lives):
+
+```bash
+# Install mcp-publisher (pre-built binary; or: brew install mcp-publisher)
+curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher && sudo mv mcp-publisher /usr/local/bin/
+mcp-publisher --help
+mcp-publisher validate
+mcp-publisher login github
+mcp-publisher publish
+curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.RodrigoMvs123/hello-agent-alp-kiro"
+```
+
+`login github` prints a device code to enter at
+https://github.com/login/device. GitHub auth is what authorizes the
+`io.github.RodrigoMvs123/*` namespace. The registry is in preview; a
+published version is immutable, so bump `version` in `server.json` for any
+later update.
 
 ## Open items and blockers
 
