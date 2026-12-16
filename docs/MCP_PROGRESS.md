@@ -2,11 +2,12 @@
 
 ## Resume here
 
-Next action (agent): remove `python312.exe` on this branch, then open
-the PR. After this PR is opened, the next action is the maintainer's: test branch
-`feat/mcp-streamable-http-claude-connector`, merge when satisfied, redeploy to
-Render, and add `https://hello-agent-alp-kiro.onrender.com/mcp` as a Claude
-custom connector (step 1.9). Do not run `mcp-publisher` before that live check
+Next action (**maintainer**): test branch
+`feat/mcp-streamable-http-claude-connector` locally, apply the `deploy.yml`
+fix below (the GitHub App used by the agent lacks `workflows` permission, so
+it could not push that one file), merge when satisfied, redeploy to Render,
+and add `https://hello-agent-alp-kiro.onrender.com/mcp` as a Claude custom
+connector (step 1.9). Do not run `mcp-publisher` before that live check
 passes (step 2.4 is maintainer-only).
 
 ## Status
@@ -19,7 +20,7 @@ passes (step 2.4 is maintainer-only).
 | 1.4 | Add CORS | done | 2026-12-16 |
 | 1.5 | Tool `title` + `readOnlyHint`/`destructiveHint` from the card's `readonly` | done | 2026-12-16 |
 | 1.6 | Public `/mcp` read-only by default; write tools gated by `MCP_EXPOSE_WRITE_TOOLS` (default `false`); reject local paths in `ingest_media` unless flag on | done | 2026-12-16 |
-| 1.7 | Fix `deploy.yml` paths / pip install location; remove `python312.exe`; correct tool counts + Connect section if actually wrong | in progress | 2026-12-16 |
+| 1.7 | Fix `deploy.yml` paths / pip install location; remove `python312.exe`; correct tool counts + Connect section if actually wrong | blocked (deploy.yml only) | 2026-12-16 |
 | 1.8 | Verify locally: curl `initialize`, `tools/list`, `tools/call`; MCP Inspector | done | 2026-12-16 |
 | 1.9 | After redeploy: repeat against live URL, add as Claude custom connector | blocked (maintainer) | 2026-12-16 |
 | 2.1 | Read current MCP Registry publishing docs/schema | done | 2026-12-16 |
@@ -103,6 +104,13 @@ Tool counts were verified in code, not taken from the issue draft:
 
 ## Dated log
 
+- 2026-12-16 — Step 1.7 (rest): `python312.exe` deleted on this branch
+  (commit `721fbd3`). The `deploy.yml` fix could **not** be pushed: GitHub
+  returned `403 refusing to allow a GitHub App to create or update workflow
+  .github/workflows/deploy.yml without workflows permission`. The exact
+  change the maintainer still needs to apply is in Open items below.
+  Everything else in 1.7 is done, so the step is marked blocked on that
+  one file rather than done.
 - 2026-12-16 — Steps 1.7 (partial), 2.2–2.4: fixed `deploy.yml` path filter
   to the real `hello-agent-alp-kiro/` files (+ root `Dockerfile`) and its
   `pip install` to `hello-agent-alp-kiro/requirements.txt` (YAML parses).
@@ -161,6 +169,17 @@ published version is immutable, so bump `version` in `server.json` for any
 later update.
 
 ## Open items and blockers
+
+- `deploy.yml` fix — **maintainer** (GitHub App lacks `workflows`
+  permission). In `.github/workflows/deploy.yml`, change the push `paths:`
+  filter from `agent.alp.json` / `server.py` / `requirements.txt` to
+  `hello-agent-alp-kiro/agent.alp.json`, `hello-agent-alp-kiro/server.py`,
+  `hello-agent-alp-kiro/requirements.txt`,
+  `hello-agent-alp-kiro/render.yaml`, `Dockerfile`; and change
+  `pip install -r requirements.txt` to
+  `pip install -r hello-agent-alp-kiro/requirements.txt`. Until then the
+  workflow only runs via manual `workflow_dispatch`, so merging this PR
+  will not auto-trigger a Render deploy from the path filter.
 
 - 1.9 live verification — **maintainer**: test this branch, merge, redeploy
   to Render (agent must not redeploy), then add the live `/mcp` URL as a
