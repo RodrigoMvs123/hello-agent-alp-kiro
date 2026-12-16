@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.RodrigoMvs123/hello-agent-alp-kiro",
+  "title": "Hello Agent",
+  "description": "ALP Hello Agent: read-only MCP tools for knowledge search, web search and topic digests.",
+  "repository": {
+    "url": "https://github.com/RodrigoMvs123/hello-agent-alp-kiro",
+    "source": "github"
+  },
+  "version": "2.0.0",
+  "websiteUrl": "https://hello-agent-alp-kiro.onrender.com/",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://hello-agent-alp-kiro.onrender.com/mcp"
+    }
+  ]
+}

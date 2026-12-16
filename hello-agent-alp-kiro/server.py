@@ -11,8 +11,10 @@ GET  /persona       → agent persona (v0.4.0 required)
 GET  /agents        → all agent cards (v0.4.0 optional)
 GET  /tools         → tool list (Claude Code / Claude Desktop)
 POST /tools/{name}  → execute a tool
-GET  /mcp           → MCP SSE stream (Kiro)
-POST /mcp           → MCP JSON-RPC messages (Kiro)
+POST /mcp           → MCP Streamable HTTP, public read-only tools
+POST /mcp/full      → MCP Streamable HTTP, all tools; private token or OAuth
+GET  /mcp           → legacy MCP HTTP+SSE stream (existing Kiro config)
+DELETE /mcp         → 405 (stateless: no session to terminate)
 GET  /logs          → recent log entries
 
 Kiro MCP config (.kiro/settings/mcp.json)
@@ -25,25 +27,33 @@ Kiro MCP config (.kiro/settings/mcp.json)
   }
 }
 
-Claude Code / Claude Desktop config
+Claude custom connector / Claude Code
 ------------------------------------
-{
-  "mcpServers": {
-    "hello-agent": {
-      "url": "http://localhost:8000/tools"
-    }
-  }
-}
+Public, read-only tools (no auth):
+  https://hello-agent-alp-kiro.onrender.com/mcp
+All 13 tools, for the owner only (private token header or OAuth sign-in):
+  https://hello-agent-alp-kiro.onrender.com/mcp/full
+Locally: http://localhost:8000/mcp and http://localhost:8000/mcp/full
+
+/mcp/full returns 401 until the request carries MCP_PRIVATE_TOKEN
+(Authorization: Bearer, X-API-Key, X-Auth-Token or X-MCP-Token header) or a
+valid OAuth access token from MCP_OAUTH_ISSUER. A valid credential sent to
+the public /mcp URL also unlocks all 13 tools there. See README "Connect as
+a Claude custom connector" for setup. MCP_EXPOSE_WRITE_TOOLS=true exposes
+every tool unauthenticated — never enable that on a public deployment.
 """
 
 import asyncio
+import hmac
 import json
 import os
 import logging
 import re
 import subprocess
 import tempfile
+import time
 import uuid
+from urllib.parse import urlsplit
 from datetime import datetime
 from pathlib import Path
 
@@ -58,7 +68,13 @@ from PIL import Image
 import io
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+
+try:
+    import jwt as _pyjwt
+except ImportError:  # OAuth validation fails closed; token/public still work
+    _pyjwt = None
 
 # ---------------------------------------------------------------------------
 # Bootstrap
@@ -148,6 +164,20 @@ def _search_knowledge(query: str, top_k: int = 3) -> list[dict]:
 
 
 app = FastAPI(title="ALP Hello Agent", version="0.9.0")
+
+# CORS: browser-based MCP clients (e.g. MCP Inspector) and Claude's connector
+# infrastructure call /mcp cross-origin. The public endpoint is authless and
+# read-only by default. /mcp/full uses header credentials (no cookies), so
+# credentialed CORS is not needed; WWW-Authenticate must be readable by
+# browser-based clients starting the OAuth flow.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["Mcp-Session-Id", "MCP-Protocol-Version", "WWW-Authenticate"],
+)
 
 _log_buffer: list[dict] = []
 _sse_clients: dict[str, asyncio.Queue] = {}
@@ -1547,51 +1577,500 @@ async def ingest_from_url(request: Request):
 
 
 # ---------------------------------------------------------------------------
-# MCP JSON-RPC helpers
+# MCP — Streamable HTTP transport (stateless) + legacy HTTP+SSE for Kiro
 # ---------------------------------------------------------------------------
+#
+# POST /mcp   Streamable HTTP: one JSON-RPC message per POST. The server is
+#             stateless and issues no Mcp-Session-Id (the spec permits this),
+#             so clients simply POST each message. Requests get a JSON
+#             response (or a single SSE `message` event if the client only
+#             accepts text/event-stream); notifications/responses get
+#             202 Accepted with no body.
+# GET /mcp    Legacy HTTP+SSE stream for the existing Kiro config (plain
+#             `url`, no `type`): sends an `endpoint` event with the POST URL
+#             derived from the request itself. A Streamable HTTP client that
+#             sends an MCP-Protocol-Version header gets 405 instead — this
+#             server has no server-initiated stream.
+# DELETE /mcp 405: there is no session to terminate (stateless).
+#
+# Public exposure: by default /mcp exposes only the read-only tools listed in
+# _MCP_PUBLIC_TOOLS. The write tools (remember, forget, research_topic,
+# ingest_media) and recall (which reads session memory) require one of:
+#   * a private token (MCP_PRIVATE_TOKEN) sent as Authorization: Bearer,
+#     X-API-Key, X-Auth-Token or X-MCP-Token (Claude static_headers), or
+#   * an OAuth access token (JWT) from MCP_OAUTH_ISSUER, validated as an
+#     OAuth resource server (RFC 9728 metadata + 401 challenge on /mcp/full),
+#   * or MCP_EXPOSE_WRITE_TOOLS=true (unauthenticated; never on a public
+#     deployment).
+# A separate /mcp/full endpoint exists because Claude only starts OAuth
+# sign-in on a real 401 — a 200 from the public /mcp would never trigger it.
+# /mcp/full therefore answers 401 to unauthenticated requests and exposes
+# all 13 tools once authenticated by either method. A valid credential sent
+# to the public /mcp URL unlocks all 13 there too; an invalid or missing
+# credential there simply gets the public 8. The REST endpoints (/tools,
+# /tools/{name}) are unchanged and still expose every tool, as before.
+
+_MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+# Read-only tools exposed on the public /mcp endpoint by default (issue #1).
+# `recall` is readonly in the card but deliberately not public: it reads
+# session memory written by `remember`, which is gated.
+_MCP_PUBLIC_TOOLS = (
+    "greet",
+    "echo",
+    "get_agent_card",
+    "chat",
+    "search_knowledge",
+    "web_search",
+    "search_knowledge_db",
+    "summarize_topic_updates",
+)
+
+_MCP_TOOL_TITLES = {
+    "greet": "Greet",
+    "echo": "Echo",
+    "get_agent_card": "Get Agent Card",
+    "chat": "Chat",
+    "search_knowledge": "Search Knowledge",
+    "web_search": "Web Search",
+    "remember": "Remember",
+    "recall": "Recall",
+    "forget": "Forget",
+    "search_knowledge_db": "Search Knowledge DB",
+    "ingest_media": "Ingest Media",
+    "research_topic": "Research Topic",
+    "summarize_topic_updates": "Summarize Topic Updates",
+}
+
+# Tools that interact with the outside world (openWorldHint).
+_MCP_OPEN_WORLD_TOOLS = {
+    "chat",
+    "web_search",
+    "search_knowledge_db",
+    "ingest_media",
+    "research_topic",
+    "summarize_topic_updates",
+}
 
 
-def _mcp_tools_list() -> list[dict]:
-    return [
+def _mcp_expose_write_tools() -> bool:
+    return os.getenv("MCP_EXPOSE_WRITE_TOOLS", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _mcp_exposed_tool_names(authorized: bool = False) -> list[str]:
+    if authorized or _mcp_expose_write_tools():
+        return list(TOOLS)
+    return [name for name in _MCP_PUBLIC_TOOLS if name in TOOLS]
+
+
+# ---------------------------------------------------------------------------
+# MCP authentication: private token + OAuth resource server
+# ---------------------------------------------------------------------------
+#
+# Env configuration (all optional; unset = that method disabled):
+#   MCP_PRIVATE_TOKEN          shared secret for header auth
+#   MCP_OAUTH_ISSUER           authorization server issuer URL, e.g.
+#                              https://your-domain.authkit.app (WorkOS)
+#   MCP_OAUTH_AUDIENCE         expected JWT `aud`; default is the /mcp/full
+#                              resource URL (the RFC 8707 resource indicator
+#                              registered at the authorization server)
+#   MCP_OAUTH_JWKS_URL         JWKS endpoint; default is discovered from the
+#                              issuer's RFC 8414 / OIDC metadata
+#   MCP_OAUTH_ALLOWED_SUBJECTS comma-separated JWT `sub` allowlist
+#   MCP_OAUTH_ALLOWED_EMAILS   comma-separated JWT `email` allowlist
+#   MCP_PUBLIC_BASE_URL        public origin, e.g.
+#                              https://hello-agent-alp-kiro.onrender.com;
+#                              default derives it from the request (proxy
+#                              forwarded headers). Set it in production so
+#                              the metadata `resource` value is stable.
+
+_MCP_OAUTH_SCOPES = ("openid", "profile", "email")
+_MCP_JWT_ALGORITHMS = ("RS256", "RS384", "RS512", "ES256", "ES384", "EdDSA")
+_MCP_JWKS_CACHE_TTL = 3600.0
+_mcp_jwks_cache: dict = {"url": None, "keys": {}, "fetched_at": 0.0}
+_mcp_discovery_cache: dict = {"issuer": None, "jwks_url": None, "fetched_at": 0.0}
+
+
+def _env(name: str) -> str:
+    return os.getenv(name, "").strip()
+
+
+def _csv_env(name: str) -> list[str]:
+    return [part.strip() for part in _env(name).split(",") if part.strip()]
+
+
+def _mcp_public_base_url(request: Request) -> str:
+    configured = _env("MCP_PUBLIC_BASE_URL").rstrip("/")
+    if configured:
+        return configured
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    host = request.headers.get(
+        "x-forwarded-host", request.headers.get("host", request.url.netloc)
+    )
+    return f"{proto}://{host}"
+
+
+def _mcp_full_resource_url(request: Request) -> str:
+    return f"{_mcp_public_base_url(request)}/mcp/full"
+
+
+def _oauth_issuer() -> str:
+    return _env("MCP_OAUTH_ISSUER").rstrip("/")
+
+
+def _oauth_configured() -> bool:
+    return bool(_oauth_issuer())
+
+
+def _bearer_token(request: Request) -> str:
+    auth = request.headers.get("authorization", "").strip()
+    scheme, _, value = auth.partition(" ")
+    if scheme.lower() == "bearer" and value.strip():
+        return value.strip()
+    return ""
+
+
+def _credential_candidates(request: Request) -> list[str]:
+    candidates = []
+    bearer = _bearer_token(request)
+    if bearer:
+        candidates.append(bearer)
+    for header in ("x-api-key", "x-auth-token", "x-mcp-token"):
+        value = request.headers.get(header, "").strip()
+        if value.lower().startswith("bearer "):
+            value = value[7:].strip()
+        if value:
+            candidates.append(value)
+    return candidates
+
+
+def _private_token_ok(request: Request) -> bool:
+    configured = _env("MCP_PRIVATE_TOKEN")
+    if not configured:
+        return False
+    return any(
+        hmac.compare_digest(candidate.encode(), configured.encode())
+        for candidate in _credential_candidates(request)
+    )
+
+
+async def _fetch_json(url: str) -> dict:
+    async with httpx.AsyncClient(timeout=5.0) as http:
+        resp = await http.get(url, headers={"Accept": "application/json"})
+        resp.raise_for_status()
+        data = resp.json()
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object from {url}")
+    return data
+
+
+async def _oauth_jwks_url() -> str:
+    configured = _env("MCP_OAUTH_JWKS_URL")
+    if configured:
+        return configured
+    issuer = _oauth_issuer()
+    cache = _mcp_discovery_cache
+    if (
+        cache["issuer"] == issuer
+        and cache["jwks_url"]
+        and time.monotonic() - cache["fetched_at"] < _MCP_JWKS_CACHE_TTL
+    ):
+        return cache["jwks_url"]
+    parts = urlsplit(issuer)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    candidates = []
+    for url in (
+        f"{origin}/.well-known/oauth-authorization-server{parts.path}",
+        f"{issuer}/.well-known/oauth-authorization-server",
+        f"{issuer}/.well-known/openid-configuration",
+    ):
+        if url not in candidates:
+            candidates.append(url)
+    last_error: Exception | None = None
+    for url in candidates:
+        try:
+            metadata = await _fetch_json(url)
+        except Exception as exc:  # try the next discovery form
+            last_error = exc
+            continue
+        advertised_issuer = str(metadata.get("issuer", "")).rstrip("/")
+        if advertised_issuer and advertised_issuer != issuer:
+            last_error = ValueError(
+                f"Discovery issuer {advertised_issuer!r} != configured {issuer!r}"
+            )
+            continue
+        jwks_url = str(metadata.get("jwks_uri", "")).strip()
+        if jwks_url:
+            cache.update(
+                {"issuer": issuer, "jwks_url": jwks_url, "fetched_at": time.monotonic()}
+            )
+            return jwks_url
+        last_error = ValueError(f"No jwks_uri in metadata from {url}")
+    raise RuntimeError(f"OAuth discovery failed for {issuer}: {last_error}")
+
+
+async def _oauth_signing_key(kid: str | None):
+    """Return the PyJWT key for `kid`, caching the JWKS and refetching once
+    on a kid miss (key rotation)."""
+    jwks_url = await _oauth_jwks_url()
+    cache = _mcp_jwks_cache
+    fresh = (
+        cache["url"] == jwks_url
+        and cache["keys"]
+        and time.monotonic() - cache["fetched_at"] < _MCP_JWKS_CACHE_TTL
+    )
+    if not fresh or (kid and kid not in cache["keys"]):
+        for attempt in range(2):
+            document = await _fetch_json(jwks_url)
+            keys = {}
+            for jwk in document.get("keys", []):
+                if isinstance(jwk, dict) and jwk.get("kty"):
+                    keys[jwk.get("kid")] = jwk
+            if not keys:
+                raise RuntimeError(f"No usable keys in JWKS from {jwks_url}")
+            cache.update(
+                {"url": jwks_url, "keys": keys, "fetched_at": time.monotonic()}
+            )
+            if not kid or kid in keys:
+                break
+            # Kid miss may mean the authorization server rotated keys
+            # between our cache fill and this request: refetch once.
+    jwk = cache["keys"].get(kid)
+    if jwk is None and kid is None and len(cache["keys"]) == 1:
+        jwk = next(iter(cache["keys"].values()))
+    if jwk is None:
+        raise RuntimeError(f"No JWKS key for kid={kid!r}")
+    return _pyjwt.PyJWK(jwk).key
+
+
+async def _oauth_token_ok(request: Request) -> bool:
+    issuer = _oauth_issuer()
+    token = _bearer_token(request)
+    if not issuer or not token or _pyjwt is None:
+        return False
+    try:
+        header = _pyjwt.get_unverified_header(token)
+        algorithm = header.get("alg", "")
+        if algorithm not in _MCP_JWT_ALGORITHMS:
+            return False
+        key = await _oauth_signing_key(header.get("kid"))
+        audience = _env("MCP_OAUTH_AUDIENCE") or _mcp_full_resource_url(request)
+        claims = _pyjwt.decode(
+            token,
+            key,
+            algorithms=[algorithm],
+            audience=audience,
+            issuer=issuer,
+            leeway=10,
+            options={"require": ["exp", "iss", "aud"]},
+        )
+    except Exception as exc:
+        _log("warning", f"MCP OAuth token rejected: {type(exc).__name__}: {exc}")
+        return False
+    if claims.get("sub_profile") == "ai_agent":
+        return False
+    allowed_subjects = _csv_env("MCP_OAUTH_ALLOWED_SUBJECTS")
+    if allowed_subjects and str(claims.get("sub", "")) not in allowed_subjects:
+        return False
+    allowed_emails = [email.lower() for email in _csv_env("MCP_OAUTH_ALLOWED_EMAILS")]
+    if allowed_emails and str(claims.get("email", "")).lower() not in allowed_emails:
+        return False
+    return True
+
+
+async def _mcp_authorized(request: Request) -> bool:
+    """True when the request carries the private token or a valid OAuth
+    access token. Either unlocks all 13 tools."""
+    if _private_token_ok(request):
+        return True
+    return await _oauth_token_ok(request)
+
+
+def _mcp_unauthorized(request: Request) -> JSONResponse:
+    """401 challenge for /mcp/full. Claude starts OAuth sign-in only on a
+    real 401, and reads the Protected Resource Metadata URL from here."""
+    if _oauth_configured():
+        metadata_url = (
+            f"{_mcp_public_base_url(request)}"
+            "/.well-known/oauth-protected-resource/mcp/full"
+        )
+        challenge = (
+            f'Bearer resource_metadata="{metadata_url}", '
+            f'scope="{" ".join(_MCP_OAUTH_SCOPES)}"'
+        )
+        if _credential_candidates(request):
+            challenge = f'Bearer error="invalid_token", ' + challenge[len("Bearer ") :]
+    else:
+        challenge = 'Bearer realm="mcp-full"'
+    return JSONResponse(
         {
-            "name": t["meta"]["name"],
-            "description": t["meta"]["description"],
-            "inputSchema": t["meta"].get(
-                "input_schema", {"type": "object", "properties": {}}
+            "error": "unauthorized",
+            "error_description": (
+                "This endpoint exposes all tools and requires the private "
+                "token header or OAuth sign-in. The public read-only "
+                "endpoint is /mcp."
             ),
+        },
+        status_code=401,
+        headers={"WWW-Authenticate": challenge},
+    )
+
+
+def _protected_resource_metadata(request: Request):
+    """RFC 9728 Protected Resource Metadata for /mcp/full. Served at the
+    root well-known path and the path-inserted variant; 404 when OAuth is
+    not configured."""
+    if not _oauth_configured():
+        return JSONResponse({"error": "OAuth is not configured"}, status_code=404)
+    return JSONResponse(
+        {
+            "resource": _mcp_full_resource_url(request),
+            "authorization_servers": [_oauth_issuer()],
+            "bearer_methods_supported": ["header"],
+            "scopes_supported": list(_MCP_OAUTH_SCOPES),
+            "resource_name": "ALP Hello Agent (all tools)",
         }
-        for t in TOOLS.values()
-    ]
+    )
 
 
-async def _handle_mcp_message(msg: dict):
-    method = msg.get("method", "")
+@app.get("/.well-known/oauth-protected-resource")
+async def oauth_protected_resource_root(request: Request):
+    return _protected_resource_metadata(request)
+
+
+@app.get("/.well-known/oauth-protected-resource/mcp/full")
+async def oauth_protected_resource_full(request: Request):
+    return _protected_resource_metadata(request)
+
+
+def _mcp_tools_list(include_all: bool = False, authorized: bool = False) -> list[dict]:
+    names = list(TOOLS) if include_all else _mcp_exposed_tool_names(authorized)
+    tools = []
+    for name in names:
+        meta = TOOLS[name]["meta"]
+        readonly = bool(meta.get("readonly", False))
+        tools.append(
+            {
+                "name": meta["name"],
+                "title": _MCP_TOOL_TITLES.get(
+                    meta["name"], meta["name"].replace("_", " ").title()
+                ),
+                "description": meta["description"],
+                "inputSchema": meta.get(
+                    "input_schema", {"type": "object", "properties": {}}
+                ),
+                "annotations": {
+                    "title": _MCP_TOOL_TITLES.get(
+                        meta["name"], meta["name"].replace("_", " ").title()
+                    ),
+                    "readOnlyHint": readonly,
+                    "destructiveHint": not readonly,
+                    "idempotentHint": readonly,
+                    "openWorldHint": meta["name"] in _MCP_OPEN_WORLD_TOOLS,
+                },
+            }
+        )
+    return tools
+
+
+def _jsonrpc_error(msg_id, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+async def _handle_mcp_message(msg: dict, authorized: bool = False):
+    """Handle one JSON-RPC message. Returns a response dict, or None for
+    notifications and client responses (which get HTTP 202, no body)."""
+    if not isinstance(msg, dict):
+        return _jsonrpc_error(None, -32600, "Invalid Request: expected an object")
+
+    method = msg.get("method")
     msg_id = msg.get("id")
-    params = msg.get("params", {})
+    params = msg.get("params") or {}
+
+    # A message without a method is a client response to a server request;
+    # this server sends none, but accept it per spec (202, no body).
+    if method is None:
+        return None
+    # Notifications have no id and never get a JSON-RPC response.
+    if "id" not in msg:
+        return None
 
     if method == "initialize":
+        requested = params.get("protocolVersion")
+        negotiated = (
+            requested
+            if requested in _MCP_PROTOCOL_VERSIONS
+            else _MCP_PROTOCOL_VERSIONS[0]
+        )
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
             "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": CARD["name"], "version": CARD["alp_version"]},
+                "protocolVersion": negotiated,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {
+                    "name": CARD.get("id", "hello-agent"),
+                    "title": CARD.get("name", "Hello Agent"),
+                    "version": CARD.get("metadata", {}).get(
+                        "version", CARD.get("alp_version", "0.9.0")
+                    ),
+                },
+                "instructions": (
+                    "ALP Hello Agent. All tools are available on this "
+                    "authenticated endpoint."
+                    if authorized or _mcp_expose_write_tools()
+                    else "ALP Hello Agent. This public endpoint exposes "
+                    "read-only tools only; the owner endpoint is /mcp/full."
+                ),
             },
         }
 
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": _mcp_tools_list()}}
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"tools": _mcp_tools_list(authorized=authorized)},
+        }
 
     if method == "tools/call":
         tool_name = params.get("name", "")
         tool_input = params.get("arguments", params.get("input", {}))
-        if tool_name not in TOOLS:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {"code": -32601, "message": f"Tool '{tool_name}' not found"},
-            }
+        if not isinstance(tool_input, dict):
+            return _jsonrpc_error(msg_id, -32602, "Invalid params: arguments must be an object")
+        if tool_name not in _mcp_exposed_tool_names(authorized):
+            return _jsonrpc_error(
+                msg_id, -32602, f"Tool '{tool_name}' not found or not exposed on this endpoint"
+            )
+        # Defense in depth: never read server-local files via an
+        # unauthenticated request.
+        if (
+            tool_name == "ingest_media"
+            and not authorized
+            and not _mcp_expose_write_tools()
+        ):
+            file_path = str(tool_input.get("file_path", ""))
+            if not file_path.startswith(("http://", "https://")):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Local file paths are not accepted on the public MCP endpoint; pass a public https URL.",
+                            }
+                        ],
+                        "isError": True,
+                    },
+                }
         try:
             fn = TOOLS[tool_name]["fn"]
             result = (
@@ -1600,14 +2079,13 @@ async def _handle_mcp_message(msg: dict):
                 else fn(tool_input)
             )
             _log("info", f"MCP tool '{tool_name}' succeeded")
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps(result)}],
-                    "isError": False,
-                },
+            response_result = {
+                "content": [{"type": "text", "text": json.dumps(result)}],
+                "isError": False,
             }
+            if isinstance(result, dict):
+                response_result["structuredContent"] = result
+            return {"jsonrpc": "2.0", "id": msg_id, "result": response_result}
         except Exception as exc:
             return {
                 "jsonrpc": "2.0",
@@ -1618,32 +2096,57 @@ async def _handle_mcp_message(msg: dict):
                 },
             }
 
-    if method.startswith("notifications/"):
-        return None
-
-    return {
-        "jsonrpc": "2.0",
-        "id": msg_id,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
-    }
+    return _jsonrpc_error(msg_id, -32601, f"Method not found: {method}")
 
 
-# ---------------------------------------------------------------------------
-# MCP SSE endpoint (Kiro)
-# ---------------------------------------------------------------------------
+def _mcp_origin_allowed(request: Request) -> bool:
+    """DNS-rebinding guard: when this server is reached via a loopback host,
+    only loopback Origins may talk to /mcp. Public deployments are authless
+    and read-only by default, so any Origin is allowed there (CORS)."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    host = (request.url.hostname or "").lower()
+    if host not in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    origin_host = httpx.URL(origin).host.lower() if "://" in origin else ""
+    return origin_host in {"localhost", "127.0.0.1", "::1"}
 
 
 @app.get("/mcp")
-async def mcp_sse(request: Request):
-    """MCP SSE transport — Kiro connects here."""
+async def mcp_get(request: Request):
+    """Legacy HTTP+SSE stream (Kiro), or 405 for Streamable HTTP clients."""
+    if not _mcp_origin_allowed(request):
+        return JSONResponse(
+            _jsonrpc_error(None, -32600, "Origin not allowed"), status_code=403
+        )
+    # A Streamable HTTP client identifies itself with MCP-Protocol-Version;
+    # this stateless server offers no server-initiated stream.
+    if request.headers.get("mcp-protocol-version"):
+        return JSONResponse(
+            _jsonrpc_error(None, -32601, "No server-initiated stream; use POST /mcp"),
+            status_code=405,
+            headers={"Allow": "POST"},
+        )
+    accept = request.headers.get("accept", "")
+    if accept and "text/event-stream" not in accept and "*/*" not in accept:
+        return JSONResponse(
+            _jsonrpc_error(None, -32600, "Not Acceptable: GET /mcp requires text/event-stream"),
+            status_code=406,
+        )
     session_id = str(uuid.uuid4())
     queue: asyncio.Queue = asyncio.Queue()
     _sse_clients[session_id] = queue
     _log("info", f"MCP SSE client connected: {session_id}")
+    # Derive the endpoint from the request so remote clients are told to POST
+    # to this server, not to their own localhost. Behind Render's proxy the
+    # forwarded proto/host headers carry the public origin.
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    host = request.headers.get("x-forwarded-host", request.headers.get("host", request.url.netloc))
+    endpoint_url = f"{proto}://{host}/mcp?session_id={session_id}"
 
     async def event_stream():
         try:
-            endpoint_url = f"http://localhost:{PORT}/mcp?session_id={session_id}"
             yield f"event: endpoint\ndata: {endpoint_url}\n\n"
             while True:
                 try:
@@ -1668,31 +2171,138 @@ async def mcp_sse(request: Request):
     )
 
 
-@app.post("/mcp")
-async def mcp_post(request: Request):
-    """MCP JSON-RPC message receiver — Kiro POSTs here."""
-    session_id = request.query_params.get("session_id")
-    _log("info", f"MCP POST session={session_id}")
+@app.delete("/mcp")
+async def mcp_delete():
+    """Stateless transport: no session exists to terminate."""
+    return JSONResponse(
+        _jsonrpc_error(None, -32601, "No session to terminate; this server is stateless"),
+        status_code=405,
+        headers={"Allow": "POST, GET"},
+    )
+
+
+@app.get("/mcp/full")
+async def mcp_full_get(request: Request):
+    """Authenticated endpoint: 401 challenge first (starts OAuth in Claude),
+    then 405 — this stateless server offers no server-initiated stream."""
+    if not _mcp_origin_allowed(request):
+        return JSONResponse(
+            _jsonrpc_error(None, -32600, "Origin not allowed"), status_code=403
+        )
+    if not await _mcp_authorized(request):
+        return _mcp_unauthorized(request)
+    return JSONResponse(
+        _jsonrpc_error(None, -32601, "No server-initiated stream; use POST /mcp/full"),
+        status_code=405,
+        headers={"Allow": "POST"},
+    )
+
+
+@app.delete("/mcp/full")
+async def mcp_full_delete(request: Request):
+    if not await _mcp_authorized(request):
+        return _mcp_unauthorized(request)
+    return JSONResponse(
+        _jsonrpc_error(None, -32601, "No session to terminate; this server is stateless"),
+        status_code=405,
+        headers={"Allow": "POST"},
+    )
+
+
+async def _mcp_post(request: Request, require_auth: bool):
+    """Streamable HTTP message endpoint; also accepts legacy SSE-session
+    POSTs on the public endpoint. With require_auth (/mcp/full) an
+    unauthenticated request gets the 401 challenge before anything else, so
+    OAuth clients start sign-in; authenticated requests see all 13 tools.
+    On the public endpoint a valid credential also unlocks all 13, while a
+    missing/invalid one simply gets the public read-only set."""
+    if not _mcp_origin_allowed(request):
+        return JSONResponse(
+            _jsonrpc_error(None, -32600, "Origin not allowed"), status_code=403
+        )
+    authorized = await _mcp_authorized(request)
+    if require_auth and not authorized:
+        return _mcp_unauthorized(request)
+    protocol_version = request.headers.get("mcp-protocol-version")
+    if protocol_version and protocol_version not in _MCP_PROTOCOL_VERSIONS:
+        return JSONResponse(
+            _jsonrpc_error(
+                None,
+                -32600,
+                f"Unsupported MCP-Protocol-Version: {protocol_version}. "
+                f"Supported: {', '.join(_MCP_PROTOCOL_VERSIONS)}",
+            ),
+            status_code=400,
+        )
+    accept = request.headers.get("accept", "")
+    accepts_json = (
+        not accept or "application/json" in accept or "*/*" in accept
+    )
+    accepts_sse = "text/event-stream" in accept or "*/*" in accept
+    if not accepts_json and not accepts_sse:
+        return JSONResponse(
+            _jsonrpc_error(
+                None,
+                -32600,
+                "Not Acceptable: Accept must include application/json and/or text/event-stream",
+            ),
+            status_code=406,
+        )
     try:
         body = await request.json()
     except Exception:
-        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+        return JSONResponse(
+            _jsonrpc_error(None, -32700, "Parse error: invalid JSON"), status_code=400
+        )
 
+    session_id = request.query_params.get("session_id") if not require_auth else None
+    _log(
+        "info",
+        f"MCP POST {'/mcp/full' if require_auth else '/mcp'} "
+        f"authorized={authorized} session={session_id}",
+    )
     messages = body if isinstance(body, list) else [body]
-    last_response = None
-
+    responses = []
     for msg in messages:
-        response = await _handle_mcp_message(msg)
-        if response is None:
-            continue
-        if session_id and session_id in _sse_clients:
-            await _sse_clients[session_id].put(response)
-        else:
-            last_response = response
+        response = await _handle_mcp_message(msg, authorized=authorized)
+        if response is not None:
+            responses.append(response)
 
-    if last_response:
-        return JSONResponse(last_response)
-    return JSONResponse({"ok": True})
+    # Legacy HTTP+SSE: deliver responses on the client's SSE stream and
+    # answer the POST with 202 Accepted, as that transport requires.
+    if session_id and session_id in _sse_clients:
+        for response in responses:
+            await _sse_clients[session_id].put(response)
+        return Response(status_code=202)
+
+    if not responses:
+        return Response(status_code=202)
+
+    payload = responses if isinstance(body, list) else responses[0]
+    if accepts_json:
+        return JSONResponse(payload)
+    # Client only accepts SSE: return the response as one `message` event.
+    events = "".join(
+        f"event: message\ndata: {json.dumps(response)}\n\n" for response in responses
+    )
+    return Response(
+        events,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/mcp")
+async def mcp_post(request: Request):
+    """Public Streamable HTTP endpoint (8 read-only tools; a valid private
+    token or OAuth token unlocks all 13)."""
+    return await _mcp_post(request, require_auth=False)
+
+
+@app.post("/mcp/full")
+async def mcp_full_post(request: Request):
+    """Authenticated Streamable HTTP endpoint (all 13 tools)."""
+    return await _mcp_post(request, require_auth=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1744,7 +2354,7 @@ async def list_agents():
 async def list_tools():
     """REST tool list — Claude Code / Claude Desktop."""
     _log("info", "GET /tools")
-    return {"tools": _mcp_tools_list()}
+    return {"tools": _mcp_tools_list(include_all=True)}
 
 
 @app.post("/tools/{tool_name}")
@@ -1840,9 +2450,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </header>
   <div class="grid">
     <div class="card highlight">
-      <h2>⚡ MCP SSE</h2>
-      <p>Kiro connects here — SSE transport (text/event-stream).</p>
-      <a href="/mcp" target="_blank">GET /mcp</a>
+      <h2>⚡ MCP</h2>
+      <p>Streamable HTTP endpoint — Claude custom connector / Kiro (POST). GET opens the legacy SSE stream.</p>
+      <a href="/mcp" target="_blank">/mcp</a>
     </div>
     <div class="card">
       <h2>🟢 Health</h2>
@@ -1889,15 +2499,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
   }
 }</div>
-  <div class="mono">Claude Code / Claude Desktop:
-
-{
-  "mcpServers": {
-    "hello-agent": {
-      "url": "http://localhost:8000/tools"
-    }
-  }
-}</div>
+  <div class="mono">Claude custom connector / Claude Code (remote MCP):
+public read-only tools, no auth:
+https://hello-agent-alp-kiro.onrender.com/mcp
+all 13 tools, owner only (private token or OAuth):
+https://hello-agent-alp-kiro.onrender.com/mcp/full</div>
   <footer>
     Built with <a href="https://github.com/RodrigoMvs123/agent-load-protocol" target="_blank">Agent Load Protocol</a>
     by <a href="https://github.com/RodrigoMvs123" target="_blank">@RodrigoMvs123</a>

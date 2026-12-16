@@ -130,7 +130,7 @@ Go to your repo: **Settings → Secrets and variables → Actions → New reposi
 
 ### Step 5 — Push to main
 
-The deploy workflow triggers automatically on every push to `main` that touches `agent.alp.json`, `server.py`, or `requirements.txt`.
+The deploy workflow triggers automatically on every push to `main` that touches `hello-agent-alp-kiro/agent.alp.json`, `hello-agent-alp-kiro/server.py`, `hello-agent-alp-kiro/requirements.txt`, `hello-agent-alp-kiro/render.yaml`, or the root `Dockerfile`.
 
 You can also trigger it manually: **Actions → Deploy ALP Agent → Run workflow**
 
@@ -152,7 +152,7 @@ Once deployed:
 
 ```bash
 git clone https://github.com/RodrigoMvs123/hello-agent-alp-kiro
-cd hello-agent-alp-kiro
+cd hello-agent-alp-kiro/hello-agent-alp-kiro
 
 pip install -r requirements.txt
 cp .env.example .env        # then fill in all keys
@@ -188,16 +188,88 @@ Server starts at **http://localhost:8000** — open the dashboard for all links.
 | `GET /persona` | System prompt for any runtime |
 | `GET /agents` | All hosted agent cards |
 | `GET /tools` | Tool list (Claude Code / Claude Desktop) |
-| `POST /tools/{name}` | Execute any of the 11 tools |
+| `POST /tools/{name}` | Execute any of the 13 tools |
 | `POST /upload` | Upload audio/video file directly (multipart/form-data) |
 | `POST /ingest-url` | Ingest audio/video from a public URL or Google Drive share link |
-| `GET /mcp` | MCP SSE stream (Kiro) |
-| `POST /mcp` | MCP JSON-RPC receiver (Kiro) |
+| `POST /mcp` | MCP Streamable HTTP, public read-only tools (8) |
+| `POST /mcp/full` | MCP Streamable HTTP, all 13 tools; private token or OAuth required (401 otherwise) |
+| `GET /mcp` | Legacy MCP HTTP+SSE stream (existing Kiro config) |
+| `DELETE /mcp` | 405 — stateless, no session to terminate |
+| `GET /.well-known/oauth-protected-resource/mcp/full` | RFC 9728 metadata for OAuth discovery (only when OAuth is configured) |
 | `POST /chat` | Gemini chat API |
 | `GET /chat-ui` | Chat UI in the browser |
 | `GET /logs` | Last 50 log entries |
 
 ---
+
+## Connect as a Claude custom connector
+
+There are two MCP URLs. Both speak Streamable HTTP; they differ in who can
+use them:
+
+| URL | Tools | Who |
+|---|---|---|
+| `https://hello-agent-alp-kiro.onrender.com/mcp` | 8 read-only (`greet`, `echo`, `get_agent_card`, `chat`, `search_knowledge`, `web_search`, `search_knowledge_db`, `summarize_topic_updates`) | anyone, no authentication |
+| `https://hello-agent-alp-kiro.onrender.com/mcp/full` | all 13 (adds `remember`, `recall`, `forget`, `research_topic`, `ingest_media`) | owner only: private token **or** OAuth sign-in |
+
+`/mcp/full` answers `401` until authenticated — that 401 is what makes
+Claude start the OAuth sign-in flow. A valid token/OAuth credential sent to
+the public `/mcp` URL also unlocks all 13 tools there.
+
+### Option A — private token (simplest, works today)
+
+1. Generate a token: `openssl rand -hex 32`
+2. Set it as the `MCP_PRIVATE_TOKEN` environment variable on Render (and in
+   your local `.env` for local runs). Never commit it or paste it in chat.
+3. Add the connector with URL `https://hello-agent-alp-kiro.onrender.com/mcp/full`
+   and a static header: `Authorization: Bearer <token>` (or
+   `X-API-Key: <token>`). In Claude's custom-connector dialog, enter it as
+   the static credential / request header when prompted; other clients
+   (Cursor, VS Code, MCP Inspector) take the same header in their config.
+
+### Option B — OAuth sign-in (recommended for Claude)
+
+The server acts as an OAuth resource server; a hosted authorization server
+does the sign-in. Shortest setup, with [WorkOS AuthKit](https://workos.com/docs/authkit/mcp)
+(free tier is enough):
+
+1. Create a WorkOS account/project. Note your AuthKit domain, e.g.
+   `https://your-domain.authkit.app` — that is the issuer.
+2. In the WorkOS Dashboard → **Connect → Configuration**: enable
+   **Client ID Metadata Document (CIMD)** and **Dynamic Client
+   Registration (DCR)**.
+3. In the same screen, add a **Resource Indicator**:
+   `https://hello-agent-alp-kiro.onrender.com/mcp/full`
+   (exact string — tokens are issued with this as the audience), and set it
+   as the default resource indicator.
+4. Make sure an authentication method is enabled for your own sign-in
+   (Authentication → Methods, e.g. Email + Password or Google), and create
+   your user.
+5. On Render, set these environment variables (values from steps 1–4; enter
+   them in the Render dashboard, never in chat or git):
+
+   ```
+   MCP_OAUTH_ISSUER=https://your-domain.authkit.app
+   MCP_PUBLIC_BASE_URL=https://hello-agent-alp-kiro.onrender.com
+   MCP_OAUTH_ALLOWED_EMAILS=you@example.com
+   ```
+
+   `MCP_OAUTH_ALLOWED_EMAILS` restricts the unlock to your account even if
+   other people can sign in at WorkOS (or use
+   `MCP_OAUTH_ALLOWED_SUBJECTS` with your WorkOS user id). Optional
+   overrides: `MCP_OAUTH_AUDIENCE` (default: `<base>/mcp/full`) and
+   `MCP_OAUTH_JWKS_URL` (default: discovered from the issuer metadata).
+6. Redeploy, then in Claude add a custom connector with URL
+   `https://hello-agent-alp-kiro.onrender.com/mcp/full`. Claude receives
+   the 401, discovers WorkOS from
+   `/.well-known/oauth-protected-resource/mcp/full`, and opens the sign-in.
+   After signing in, all 13 tools are listed.
+
+Any authorization server supporting CIMD or DCR, PKCE S256 and RFC 8707
+resource indicators works the same way — only `MCP_OAUTH_ISSUER` changes.
+
+> Never set `MCP_EXPOSE_WRITE_TOOLS=true` on the public deployment: it
+> exposes the write tools to anyone, with no token and no sign-in.
 
 ## Connect to Kiro
 
@@ -213,7 +285,7 @@ Paste into `.kiro/settings/mcp.json`:
 }
 ```
 
-For the deployed version replace the URL with `https://hello-agent-alp-kiro.onrender.com/mcp`.
+For the deployed version replace the URL with `https://hello-agent-alp-kiro.onrender.com/mcp`. The legacy HTTP+SSE transport is still served on `GET /mcp` for this config; Streamable HTTP clients use `POST /mcp` on the same URL.
 
 ---
 

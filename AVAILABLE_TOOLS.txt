@@ -8,7 +8,7 @@ Version: 2.0.0
 Agent Type: ALP (Agent Load Protocol) Single Agent
 LLM: Gemini 2.5 Flash
 
-Total Available Tools: 11
+Total Available Tools: 13
 
 ================================================================================
 TOOL LISTING
@@ -348,11 +348,13 @@ READ-ONLY TOOLS (Safe, No Side Effects):
   • web_search
   • recall
   • search_knowledge_db
+  • summarize_topic_updates
 
 READ-WRITE TOOLS (Modify State):
   • remember (adds/updates session memory)
   • forget (deletes session memory)
   • ingest_media (modifies knowledge database)
+  • research_topic (appends topic_events rows)
 
 ================================================================================
 ENDPOINTS REFERENCE
@@ -370,9 +372,13 @@ REST Endpoints (Claude Code / Claude Desktop):
   POST /tools/{tool_name}   - Execute a tool
   POST /chat                - Chat endpoint
   
-MCP Endpoints (Kiro):
-  GET  /mcp                 - MCP SSE transport (streaming)
-  POST /mcp                 - MCP JSON-RPC messages
+MCP Endpoints:
+  POST /mcp                 - MCP Streamable HTTP (stateless; Claude custom
+                              connector, Kiro). Read-only tools only by
+                              default; set MCP_EXPOSE_WRITE_TOOLS=true to
+                              expose all 13 (never on a public deployment).
+  GET  /mcp                 - Legacy MCP HTTP+SSE stream (existing Kiro config)
+  DELETE /mcp               - 405 (stateless: no session to terminate)
 
 Media Ingestion Endpoints (New in v1.5.0):
   POST /upload              - File upload (multipart/form-data)
@@ -527,8 +533,8 @@ END OF TOOLS DOCUMENTATION
 ================================================================================
 
 Generated: 2026-06-11
-Project Version: 1.5.0
-Total Tools Documented: 11
+Project Version: 2.0.0
+Total Tools Documented: 13
 
 ================================================================================
 

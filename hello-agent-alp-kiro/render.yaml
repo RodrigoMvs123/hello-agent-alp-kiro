@@ -19,3 +19,5 @@ services:
         sync: false
       - key: SEED_KNOWLEDGE_DB
         value: "false"
+      - key: MCP_EXPOSE_WRITE_TOOLS
+        value: "false"
