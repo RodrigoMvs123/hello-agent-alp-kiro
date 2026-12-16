@@ -5,10 +5,14 @@
 Next action (**maintainer**): test branch
 `feat/mcp-streamable-http-claude-connector` locally, apply the `deploy.yml`
 fix below (the GitHub App used by the agent lacks `workflows` permission, so
-it could not push that one file), merge when satisfied, redeploy to Render,
-and add `https://hello-agent-alp-kiro.onrender.com/mcp` as a Claude custom
-connector (step 1.9). Do not run `mcp-publisher` before that live check
-passes (step 2.4 is maintainer-only).
+it could not push that one file), then set the owner-auth env vars on Render
+(`MCP_PRIVATE_TOKEN` and/or the WorkOS OAuth vars — exact steps in README
+"Connect as a Claude custom connector"), merge when satisfied, redeploy, and
+add `https://hello-agent-alp-kiro.onrender.com/mcp/full` as a Claude custom
+connector to sign in and confirm all 13 tools (step 1.9; the public `/mcp`
+URL still gives anyone the 8 read-only tools). Do not run `mcp-publisher`
+before that live check passes (step 2.4 is maintainer-only). Never paste
+the token or provider secrets in chat — Render dashboard only.
 
 ## Status
 
@@ -27,6 +31,11 @@ passes (step 2.4 is maintainer-only).
 | 2.2 | Add root `server.json` (remote `streamable-http`) | done | 2026-12-16 |
 | 2.3 | Validate `server.json` against the schema, record result | done | 2026-12-16 |
 | 2.4 | Document exact `mcp-publisher` login/publish commands (maintainer runs them) | done | 2026-12-16 |
+| 3.1 | Owner auth design: public `/mcp` (8) + authenticated `/mcp/full` (13), 401 challenge so Claude starts OAuth (maintainer asked 2026-12-16 for BOTH token and OAuth, superseding issue #1's OAuth-out-of-scope) | done | 2026-12-16 |
+| 3.2 | Private token unlock (`MCP_PRIVATE_TOKEN`; Bearer / `X-API-Key` / `X-Auth-Token` / `X-MCP-Token`, constant-time compare) | done | 2026-12-16 |
+| 3.3 | OAuth resource server (`MCP_OAUTH_ISSUER`, RFC 9728 metadata, JWKS JWT validation, subject/email allowlist) | done (code + tests) | 2026-12-16 |
+| 3.4 | Auth tests + live local curl check of both endpoints | done | 2026-12-16 |
+| 3.5 | Provider account (WorkOS), Render env vars, live Claude sign-in test | blocked (maintainer) | 2026-12-16 |
 
 ## Verified facts (2026-12-16, against `main` @ `5f90f3a`)
 
@@ -102,7 +111,58 @@ Tool counts were verified in code, not taken from the issue draft:
   `mcp-publisher login github` + `mcp-publisher publish` are the publish
   commands. The registry is still in preview.
 
+- **Owner auth = separate `/mcp/full` endpoint, not step-up on `/mcp`.**
+  Claude starts OAuth sign-in only on a real `401` and ignores a
+  `WWW-Authenticate` header on a `200` (Anthropic connector-auth docs, read
+  2026-12-16), so an endpoint that answers `200` with 8 tools would never
+  trigger sign-in. `/mcp/full` therefore 401s unauthenticated requests with
+  `WWW-Authenticate: Bearer resource_metadata=".../.well-known/oauth-protected-resource/mcp/full", scope="openid profile email"`
+  and exposes all 13 tools once authenticated. The public `/mcp` is
+  unchanged for anonymous callers (8 tools), and a valid credential sent
+  there also unlocks 13 (static-header clients can use either URL); an
+  invalid credential there still gets the public 8 rather than a 401 whose
+  metadata `resource` would not match the requested URL.
+- **Both unlock methods, either sufficient.** Private token
+  (`MCP_PRIVATE_TOKEN`, unset = disabled) via `Authorization: Bearer`,
+  `X-API-Key` or `X-Auth-Token` (the header names Claude `static_headers`
+  supports) plus `X-MCP-Token` for other clients, compared with
+  `hmac.compare_digest`. OAuth via env-configured issuer, no hardcoded
+  provider: `MCP_OAUTH_ISSUER`, `MCP_OAUTH_AUDIENCE` (default
+  `<MCP_PUBLIC_BASE_URL>/mcp/full`), `MCP_OAUTH_JWKS_URL` (default
+  discovered from RFC 8414/OIDC metadata, issuer verified),
+  `MCP_OAUTH_ALLOWED_SUBJECTS` / `MCP_OAUTH_ALLOWED_EMAILS` allowlists so
+  only the maintainer's account unlocks write tools. JWT validation checks
+  signature (JWKS, cached 1 h, refetch once on kid miss), `iss`, `aud`,
+  `exp`; asymmetric algorithms only. RFC 9728 metadata is served at both
+  `/.well-known/oauth-protected-resource` and
+  `/.well-known/oauth-protected-resource/mcp/full`, only when OAuth is
+  configured (404 otherwise). Recommended provider: WorkOS AuthKit (CIMD +
+  DCR toggles, resource indicators); exact maintainer steps in README.
+- **New dependency `PyJWT[crypto]==2.15.1`** for JWT/JWKS verification —
+  hand-rolling RSA/ECDSA verification would be a security liability. Import
+  is optional at runtime: if missing, OAuth fails closed while the public
+  endpoint and private token keep working.
+
 ## Dated log
+
+- 2026-12-16 — Steps 3.1–3.4 (maintainer chose BOTH private token and
+  OAuth, superseding issue #1's OAuth-out-of-scope): implemented
+  `/mcp/full` with 401 + RFC 9728 challenge, private-token header auth, and
+  OAuth resource-server JWT validation in `hello-agent-alp-kiro/server.py`;
+  README Connect section rewritten with the shortest token and WorkOS
+  AuthKit setups; `.env.example` documents every new env var;
+  `PyJWT[crypto]==2.15.1` added to requirements. Added
+  `tests/test_mcp_auth.py` (18 tests: endpoint split, 401 challenge, PRM
+  shape/404, token via all four headers, wrong-token behavior, OAuth
+  valid/discovery/bad-signature/expired/wrong-aud/wrong-iss, subject and
+  email allowlists, JWKS kid-miss refetch) using a locally generated RSA
+  keypair with stubbed JWKS. Full suite: `python -m unittest discover -s
+  tests` → **33 tests OK** (15 transport + 18 auth). Live curl check
+  against uvicorn with token + OAuth env set: public `/mcp` tools/list → 8;
+  `/mcp/full` unauthenticated → 401 with `resource_metadata` challenge;
+  `/mcp/full` with `X-API-Key` → 13; wrong token → 401; PRM document
+  correct; `/health` ok. No provider account created, no secrets set, no
+  redeploy, `mcp-publisher` not run.
 
 - 2026-12-16 — Step 1.7 (rest): `python312.exe` deleted on this branch
   (commit `721fbd3`). The `deploy.yml` fix could **not** be pushed: GitHub
@@ -181,12 +241,20 @@ later update.
   workflow only runs via manual `workflow_dispatch`, so merging this PR
   will not auto-trigger a Render deploy from the path filter.
 
-- 1.9 live verification — **maintainer**: test this branch, merge, redeploy
-  to Render (agent must not redeploy), then add the live `/mcp` URL as a
-  Claude custom connector and confirm the 8 read-only tools list.
+- 1.9 / 3.5 live verification — **maintainer**: test this branch; generate
+  the private token (`openssl rand -hex 32`) and/or create the WorkOS
+  AuthKit project (enable CIMD + DCR, add resource indicator
+  `https://hello-agent-alp-kiro.onrender.com/mcp/full` as default, create
+  your user); set `MCP_PRIVATE_TOKEN` / `MCP_OAUTH_ISSUER` /
+  `MCP_PUBLIC_BASE_URL` / `MCP_OAUTH_ALLOWED_EMAILS` in the Render
+  dashboard (never in chat or git); merge, redeploy to Render (agent must
+  not redeploy), then add the live `/mcp/full` URL as a Claude custom
+  connector, sign in (or enter the static token header), and confirm all
+  13 tools list; confirm the public `/mcp` URL still lists only 8.
 - 2.4 registry publish — **maintainer**: run the documented
   `mcp-publisher` commands only after 1.9 passes (agent must not run them).
-- No OAuth in this issue (out of scope); the public endpoint stays authless
-  and read-only by default. Setting `MCP_EXPOSE_WRITE_TOOLS=true` on the
-  public Render service would expose write tools unauthenticated — do not
-  do that without adding auth first.
+  `server.json` still points at the public `/mcp` URL (8 read-only tools),
+  which is the right listing for other people.
+- Setting `MCP_EXPOSE_WRITE_TOOLS=true` on the public Render service would
+  expose write tools unauthenticated — do not do that; use `/mcp/full`
+  with the token/OAuth instead.
