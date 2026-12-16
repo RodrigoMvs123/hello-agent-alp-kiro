@@ -2,9 +2,8 @@
 
 ## Resume here
 
-Next action (agent): implement Phase 1 Streamable HTTP in
-`hello-agent-alp-kiro/server.py` (steps 1.2–1.6), then verify locally (1.8).
-After this PR is opened, the next action is the maintainer's: test branch
+Next action (agent): finish repo hygiene + registry files (1.7, 2.2–2.4),
+then open the PR. After this PR is opened, the next action is the maintainer's: test branch
 `feat/mcp-streamable-http-claude-connector`, merge when satisfied, redeploy to
 Render, and add `https://hello-agent-alp-kiro.onrender.com/mcp` as a Claude
 custom connector (step 1.9). Do not run `mcp-publisher` before that live check
@@ -15,13 +14,13 @@ passes (step 2.4 is maintainer-only).
 | Step | Description | Status | Date |
 |---|---|---|---|
 | 1.1 | Create `docs/MCP_PROGRESS.md` before any code change | done | 2026-12-16 |
-| 1.2 | Re-implement `/mcp` on Streamable HTTP; negotiate `protocolVersion`; 202 for notifications; POST + GET/DELETE per spec | in progress | 2026-12-16 |
-| 1.3 | Keep REST endpoints and Kiro localhost config working; no tool-behavior change | todo | 2026-12-16 |
-| 1.4 | Add CORS | todo | 2026-12-16 |
-| 1.5 | Tool `title` + `readOnlyHint`/`destructiveHint` from the card's `readonly` | todo | 2026-12-16 |
-| 1.6 | Public `/mcp` read-only by default; write tools gated by `MCP_EXPOSE_WRITE_TOOLS` (default `false`); reject local paths in `ingest_media` unless flag on | todo | 2026-12-16 |
+| 1.2 | Re-implement `/mcp` on Streamable HTTP; negotiate `protocolVersion`; 202 for notifications; POST + GET/DELETE per spec | done | 2026-12-16 |
+| 1.3 | Keep REST endpoints and Kiro localhost config working; no tool-behavior change | done | 2026-12-16 |
+| 1.4 | Add CORS | done | 2026-12-16 |
+| 1.5 | Tool `title` + `readOnlyHint`/`destructiveHint` from the card's `readonly` | done | 2026-12-16 |
+| 1.6 | Public `/mcp` read-only by default; write tools gated by `MCP_EXPOSE_WRITE_TOOLS` (default `false`); reject local paths in `ingest_media` unless flag on | done | 2026-12-16 |
 | 1.7 | Fix `deploy.yml` paths / pip install location; remove `python312.exe`; correct tool counts + Connect section if actually wrong | todo | 2026-12-16 |
-| 1.8 | Verify locally: curl `initialize`, `tools/list`, `tools/call`; MCP Inspector | todo | 2026-12-16 |
+| 1.8 | Verify locally: curl `initialize`, `tools/list`, `tools/call`; MCP Inspector | done | 2026-12-16 |
 | 1.9 | After redeploy: repeat against live URL, add as Claude custom connector | blocked (maintainer) | 2026-12-16 |
 | 2.1 | Read current MCP Registry publishing docs/schema | done | 2026-12-16 |
 | 2.2 | Add root `server.json` (remote `streamable-http`) | todo | 2026-12-16 |
@@ -104,6 +103,24 @@ Tool counts were verified in code, not taken from the issue draft:
 
 ## Dated log
 
+- 2026-12-16 — Steps 1.2–1.6, 1.8: implemented stateless Streamable HTTP in
+  `hello-agent-alp-kiro/server.py` (protocol negotiation for 2025-11-25 /
+  2025-06-18 / 2025-03-26 / 2024-11-05, 202 for notifications, Accept
+  negotiation with JSON or single-event SSE responses, `DELETE` → 405,
+  legacy HTTP+SSE `GET` kept with request-derived endpoint URL, CORS,
+  tool titles/annotations, read-only-by-default gating behind
+  `MCP_EXPOSE_WRITE_TOOLS`, local-path rejection for `ingest_media`).
+  Added `tests/test_mcp_streamable_http.py` (15 tests). Local verification
+  (venv with `fastapi==0.111.0`, heavy optional deps stubbed, no API keys):
+  `python -m unittest discover -s tests -v` → 15 tests OK. Against a real
+  `uvicorn` process on 127.0.0.1:8765, curl `initialize` (2025-06-18
+  negotiated) → 200, `notifications/initialized` → 202,
+  `tools/list` → the 8 read-only tools with titles/annotations,
+  `tools/call greet` → greeting + `structuredContent`, legacy SSE `GET` →
+  `endpoint` event with the request's own URL, `DELETE` → 405,
+  `GET /health` → ok, REST `GET /tools` → all 13 tools. MCP Inspector CLI
+  (`npx @modelcontextprotocol/inspector --cli ... --transport http`):
+  `tools/list` and `tools/call echo` both succeeded over Streamable HTTP.
 - 2026-12-16 — Step 1.1: created this file before any code change, on branch
   `feat/mcp-streamable-http-claude-connector` from `main` @ `5f90f3a`.
   Verified tool counts, deployment target, `deploy.yml`, and `python312.exe`
