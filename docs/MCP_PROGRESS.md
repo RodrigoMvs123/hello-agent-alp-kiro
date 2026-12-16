@@ -1,0 +1,123 @@
+# MCP Streamable HTTP — progress (issue #1)
+
+## Resume here
+
+Next action (agent): implement Phase 1 Streamable HTTP in
+`hello-agent-alp-kiro/server.py` (steps 1.2–1.6), then verify locally (1.8).
+After this PR is opened, the next action is the maintainer's: test branch
+`feat/mcp-streamable-http-claude-connector`, merge when satisfied, redeploy to
+Render, and add `https://hello-agent-alp-kiro.onrender.com/mcp` as a Claude
+custom connector (step 1.9). Do not run `mcp-publisher` before that live check
+passes (step 2.4 is maintainer-only).
+
+## Status
+
+| Step | Description | Status | Date |
+|---|---|---|---|
+| 1.1 | Create `docs/MCP_PROGRESS.md` before any code change | done | 2026-12-16 |
+| 1.2 | Re-implement `/mcp` on Streamable HTTP; negotiate `protocolVersion`; 202 for notifications; POST + GET/DELETE per spec | in progress | 2026-12-16 |
+| 1.3 | Keep REST endpoints and Kiro localhost config working; no tool-behavior change | todo | 2026-12-16 |
+| 1.4 | Add CORS | todo | 2026-12-16 |
+| 1.5 | Tool `title` + `readOnlyHint`/`destructiveHint` from the card's `readonly` | todo | 2026-12-16 |
+| 1.6 | Public `/mcp` read-only by default; write tools gated by `MCP_EXPOSE_WRITE_TOOLS` (default `false`); reject local paths in `ingest_media` unless flag on | todo | 2026-12-16 |
+| 1.7 | Fix `deploy.yml` paths / pip install location; remove `python312.exe`; correct tool counts + Connect section if actually wrong | todo | 2026-12-16 |
+| 1.8 | Verify locally: curl `initialize`, `tools/list`, `tools/call`; MCP Inspector | todo | 2026-12-16 |
+| 1.9 | After redeploy: repeat against live URL, add as Claude custom connector | blocked (maintainer) | 2026-12-16 |
+| 2.1 | Read current MCP Registry publishing docs/schema | done | 2026-12-16 |
+| 2.2 | Add root `server.json` (remote `streamable-http`) | todo | 2026-12-16 |
+| 2.3 | Validate `server.json` against the schema, record result | todo | 2026-12-16 |
+| 2.4 | Document exact `mcp-publisher` login/publish commands (maintainer runs them) | todo | 2026-12-16 |
+
+## Verified facts (2026-12-16, against `main` @ `5f90f3a`)
+
+Tool counts were verified in code, not taken from the issue draft:
+
+- Code / agent card: **13 tools** in `hello-agent-alp-kiro/agent.alp.json`,
+  all 13 wired in the `TOOLS` dict in `hello-agent-alp-kiro/server.py`.
+  Read-only (`readonly: true`, 9): `greet`, `echo`, `get_agent_card`, `chat`,
+  `search_knowledge`, `web_search`, `recall`, `search_knowledge_db`,
+  `summarize_topic_updates`.
+  Write (`readonly: false`, 4): `remember`, `forget`, `research_topic`,
+  `ingest_media`.
+- `README.md`: the Tools table lists **all 13** tools. One stale line remains:
+  the Endpoints table says "Execute any of the 11 tools".
+- `AVAILABLE_TOOLS.txt`: lists **all 13** tools (1–11 in the main body,
+  12 `research_topic` and 13 `summarize_topic_updates` appended after the
+  first "END OF TOOLS DOCUMENTATION" marker), but the header says
+  "Total Available Tools: 11" and the footer "Total Tools Documented: 11",
+  and its read-only/read-write category lists omit the two topic tools.
+  So the maintainer is right that every tool is listed in both files; only
+  the stated totals (and the category lists) are stale. Step 1.7 corrects
+  exactly those, nothing else about the listings.
+- Deployment target is Render: README Live Demo
+  (`https://hello-agent-alp-kiro.onrender.com`), root `Dockerfile` copies
+  `hello-agent-alp-kiro/` into the image and runs `uvicorn server:app`.
+  `hello-agent-alp-kiro/render.yaml` exists but is not at the repo root.
+- `deploy.yml` is indeed broken as the issue says: its `paths:` filter uses
+  root-level `agent.alp.json`, `server.py`, `requirements.txt` (the real
+  files live under `hello-agent-alp-kiro/`), and it runs
+  `pip install -r requirements.txt` at the root where no such file exists.
+- `python312.exe` (26 MB) is tracked at the repo root even though
+  `.gitignore` already lists it.
+- Current `/mcp`: `GET` is legacy HTTP+SSE and tells the client to POST to
+  `http://localhost:{PORT}/mcp?session_id=...`; `POST` hardcodes
+  `protocolVersion: 2024-11-05`, returns `200 {"ok": true}` for
+  notifications, and `_mcp_tools_list()` drops `readonly` and has no `title`.
+  There is no CORS middleware.
+
+## Decisions and reasons
+
+- **Manual Streamable HTTP in the existing FastAPI app, not the `mcp` SDK /
+  FastMCP.** The issue prefers FastMCP `stateless_http=True` *if it fits*.
+  It does not fit cleanly here: the tool registry is data-driven from
+  `agent.alp.json` (sync + async callables in one dict), the app pins
+  `fastapi==0.111.0`, and adopting the SDK would force a Starlette/Pydantic
+  upgrade plus lifespan/session-manager rewiring of a working server — a
+  much larger Render-build risk than the transport change itself. The manual
+  implementation follows the Streamable HTTP spec directly (stateless, no
+  `Mcp-Session-Id` issued, which the spec permits; `DELETE` → 405) and adds
+  no new dependency. Revisit if the stack is upgraded for other reasons.
+- **Stateless, no session id.** Matches the issue's `stateless_http=True`
+  intent. Clients that receive no `Mcp-Session-Id` simply POST each message.
+- **Legacy HTTP+SSE kept on `GET /mcp`** for the existing Kiro localhost
+  config (`.kiro/settings/mcp.json`, plain `url`, no `type`), with the
+  `endpoint` event fixed to use the request's own base URL instead of
+  hardcoded `localhost:{PORT}`, so it also works on Render. A Streamable
+  HTTP client that sends `MCP-Protocol-Version` on `GET` gets `405`
+  (no server-initiated stream), per spec.
+- **Public default tool set = the 8 read-only tools named in the issue.**
+  `recall` is `readonly: true` in the card but is *not* in the issue's
+  public list, and it reads session memory written by `remember`; exposing
+  it unauthenticated would leak that memory while `remember`/`forget` are
+  gated. So `recall` is exposed only when `MCP_EXPOSE_WRITE_TOOLS=true`
+  (full 13-tool set). REST `GET /tools` and `POST /tools/{name}` are
+  unchanged and still expose all 13, as before.
+- **Annotations are conservative:** `readOnlyHint` = card `readonly`;
+  `destructiveHint` = `not readonly`. Titles are human-readable names
+  derived from the tool name.
+- **Registry schema:** current official quickstart (read 2026-12-16) uses
+  `https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json`,
+  remote-only servers use `remotes: [{type: "streamable-http", url}]` and
+  omit `packages`; `description` is limited to 100 characters;
+  `mcp-publisher login github` + `mcp-publisher publish` are the publish
+  commands. The registry is still in preview.
+
+## Dated log
+
+- 2026-12-16 — Step 1.1: created this file before any code change, on branch
+  `feat/mcp-streamable-http-claude-connector` from `main` @ `5f90f3a`.
+  Verified tool counts, deployment target, `deploy.yml`, and `python312.exe`
+  as recorded above. Step 2.1: read the official MCP Registry quickstart and
+  the 2025-12-11 `server.schema.json`.
+
+## Open items and blockers
+
+- 1.9 live verification — **maintainer**: test this branch, merge, redeploy
+  to Render (agent must not redeploy), then add the live `/mcp` URL as a
+  Claude custom connector and confirm the 8 read-only tools list.
+- 2.4 registry publish — **maintainer**: run the documented
+  `mcp-publisher` commands only after 1.9 passes (agent must not run them).
+- No OAuth in this issue (out of scope); the public endpoint stays authless
+  and read-only by default. Setting `MCP_EXPOSE_WRITE_TOOLS=true` on the
+  public Render service would expose write tools unauthenticated — do not
+  do that without adding auth first.
